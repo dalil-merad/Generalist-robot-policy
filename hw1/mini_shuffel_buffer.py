@@ -5,6 +5,8 @@ from omegaconf import DictConfig, OmegaConf
 from transformers import T5Tokenizer, T5ForConditionalGeneration
 ## import python garbage collector
 import gc
+from functools import wraps
+from threading import RLock
 gc.enable()
 import numpy as np
 import torch
@@ -178,22 +180,62 @@ def convert_numpy_arrays_to_pil(dataset_dict):
     
     return converted_dict
 
+def _buffer_locked(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._data_lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
 class CircularBuffer:
-    """ A circular buffer implemented using a collection of numpy arrays.
-    The buffer stores images, actions, goals, goal images, rotation deltas, and open gripper states.
-    The buffer has a fixed size and overwrites old data when full.
-    The buffer is initialized with a size and a configuration object.
+    """Fixed-size training buffer backed by torch tensors.
+
+    The buffer stores flattened timestep samples used by the GRP training loop:
+    observations, actions, language goals, goal images, robot pose, termination
+    flags, optional T5 language embeddings, and optional LIBERO init states.
+    Samples are inserted at ``self._index`` and the write index wraps around
+    once the capacity is reached, unless ``cfg.dataset.download_all`` asks the
+    buffer to grow instead.
     """
     def __init__(self, size, cfg, model):
+        """Initialize storage, text encoders, and optionally preload data.
+
+        Args:
+            size: Initial number of timesteps to allocate in the buffer.
+            cfg: Hydra/OmegaConf configuration. The method reads dataset,
+                model, device, image-shape, text-tokenization, and action/pose
+                normalization settings from this object.
+            model: GRP-like model used for image normalization, action/pose
+                encoding, and optional T5 text embedding generation.
+
+        Side Effects:
+            Mutates ``cfg.vocab_size`` and ``cfg.action_dim`` to match the
+            configured character vocabulary and action statistics. If
+            ``cfg.dataset.load_dataset`` is true, downloads/loads the configured
+            Hugging Face dataset and copies samples into the torch-backed
+            internal storage.
+        """
         from cProfile import Profile
         from pstats import SortKey, Stats
-        import tensorflow_datasets as tfds
 
         # with Profile() as profile:
         self._cfg = cfg
+        self._data_lock = RLock()
         self._model = model
         self._index = 0
         self._count = 0
+        self._active_episode = None
+        self._episode_keys = {}
+        self._next_episode_id = 0
+        self._episode_splits = {}
+        split_seed = int(getattr(cfg.dataset, "split_seed", cfg.r_seed))
+        self._split_rng = np.random.default_rng(split_seed)
+        self._sampling_rng = {
+            "train": np.random.default_rng(cfg.r_seed),
+            "val": np.random.default_rng(split_seed + 1),
+        }
+        self._split_indices_cache = {}
         
         self._dataset_tmp = self.update_internal_dataset(size, old_data=None) 
                     
@@ -204,6 +246,8 @@ class CircularBuffer:
 
         self._builders = {}
         if self._cfg.dataset.num_episodes > 0:
+            import tensorflow_datasets as tfds
+
             for dataset_name in self._cfg.dataset.dataset_indicies:
                 self._builders[dataset_name] = tfds.builder_from_directory(builder_dir=dataset_name)
                 print("dataset size:", self._builders[dataset_name].info.splits["train"].num_examples)
@@ -230,15 +274,29 @@ class CircularBuffer:
             ## Only load first 200 samples for debugging
             dataset = datasets.load_dataset(self._cfg.dataset.to_name, split='train[:{}]'.format(self._cfg.dataset.buffer_size), keep_in_memory=True)
             print("Time to load huggingface dataset:", time.time() - start_)
+
+            columns = dataset.column_names
+
+            goal_text_key = "goal_text_full" if "goal_text_full" in columns else "goal"
+            terminal_key = "terminated" if "terminated" in columns else "terminal"
+            
             dataset_tmp = {
-                "img": dataset["img"][:self._cfg.dataset.buffer_size], ## Some loading optimizations to improve debugging
+                "img": dataset["img"][:self._cfg.dataset.buffer_size],
                 "action": dataset["action"][:self._cfg.dataset.buffer_size],
                 "goal_img": dataset["goal_img"][:self._cfg.dataset.buffer_size],
-                "goal_text_full": dataset["goal_text_full"][:self._cfg.dataset.buffer_size],
-                "t5_language_embedding": dataset["t5_language_embedding"][:self._cfg.dataset.buffer_size] if self._cfg.dataset.encode_with_t5 else None,
+                "goal_text_full": dataset[goal_text_key][:self._cfg.dataset.buffer_size],
+                "t5_language_embedding": (
+                    dataset["t5_language_embedding"][:self._cfg.dataset.buffer_size]
+                    if self._cfg.dataset.encode_with_t5 and "t5_language_embedding" in columns
+                    else None
+                ),
                 "pose": dataset["pose"][:self._cfg.dataset.buffer_size],
-                "terminated": dataset["terminated"][:self._cfg.dataset.buffer_size],
-                "init_state": dataset["init_state"][:self._cfg.dataset.buffer_size] if "init_state" in dataset.column_names else None,
+                "terminated": dataset[terminal_key][:self._cfg.dataset.buffer_size],
+                "init_state": (
+                    dataset["init_state"][:self._cfg.dataset.buffer_size]
+                    if "init_state" in columns
+                    else None
+                ),
             }
             print("Time to load huggingface data and copy: ", time.time() - start__)
             for i in range(len(dataset_tmp["img"])):
@@ -252,18 +310,21 @@ class CircularBuffer:
                         action,
                         dataset_tmp["goal_text_full"][i], 
                         dataset_tmp["goal_img"][i],
-                        language_instruction=dataset_tmp["t5_language_embedding"][i] if self._cfg.dataset.encode_with_t5 else None,
+                        language_instruction=dataset_tmp["t5_language_embedding"][i] if dataset_tmp["t5_language_embedding"] is not None else None,
                         terminated=dataset_tmp["terminated"][i],
-                        pose=np.concatenate([pose[2:5], pose[5:8], pose[:1]]),  # Rearranged to match eef pos, eef quat, gripper state
-                        init_state=dataset_tmp["init_state"][i] if "init_state" in dataset_tmp else None,   
+                        # Legacy generated datasets already store xyz, rotation,
+                        # gripper (7 values). Newer rows put gripper joints first.
+                        pose=pose if len(pose) == 7 else np.concatenate([pose[2:5], pose[5:8], pose[:1]]),
+                        init_state=dataset_tmp["init_state"][i] if dataset_tmp["init_state"] is not None else None 
                         )
             if self._cfg.dataset.recompute_normalizations:
+                train_rows = torch.as_tensor(self._get_split_indices("train", 1, 1), device=cfg.device)
                 scale = 1.4
-                a_std, a_mean = ((self._dataset_tmp["action"][:self._count]).std(axis=0) + 1e-8) * scale, self._dataset_tmp["action"][:self._count].mean(axis=0)
+                a_std, a_mean = ((self._dataset_tmp["action"][train_rows]).std(axis=0) + 1e-8) * scale, self._dataset_tmp["action"][train_rows].mean(axis=0)
                 self._cfg.dataset.action_std = [float(x) for x in a_std]
                 self._cfg.dataset.action_mean = [float(x) for x in a_mean   ]
                 print("Recomputed action normalizations: mean:", self._cfg.dataset.action_mean, " std:", self._cfg.dataset.action_std)
-                s_std, s_mean = ((self._dataset_tmp["pose"][:self._count]).std(axis=0) + 1e-8) * scale, self._dataset_tmp["pose"][:self._count].mean(axis=0)
+                s_std, s_mean = ((self._dataset_tmp["pose"][train_rows]).std(axis=0) + 1e-8) * scale, self._dataset_tmp["pose"][train_rows].mean(axis=0)
                 self._cfg.dataset.pose_mean = [float(x) for x in s_mean]
                 self._cfg.dataset.pose_std = [float(x) for x in s_std]
             print("Loaded dataset with size:", self._count)
@@ -275,7 +336,30 @@ class CircularBuffer:
             print("Time to load full dataset:", time.time() - start_)
 
     def update_internal_dataset(self, size, old_data=None):
+        """Create or grfow the internal tensor dictionary.
+
+        Args:
+            size: Number of timesteps to allocate.
+            old_data: Optional previous storage dictionary. When provided, the
+                existing values are copied into the new allocation.
+
+        Returns:
+            A dictionary containing preallocated storage for images, actions,
+            poses, tokenized goals, goal images, termination flags, optional T5
+            language embeddings, and optional init states.
+
+        Notes:
+            Most fields are torch tensors placed directly on ``cfg.device``.
+            ``goal_text_full`` remains a Python list of strings because it is
+            variable-length text.
+        """
         self._size = size
+        for name in ("_row_episode_ids", "_row_write_ids"):
+            old = getattr(self, name, None)
+            rows = np.full(size, -1, dtype=np.int64)
+            if old_data is not None and old is not None:
+                rows[:len(old)] = old
+            setattr(self, name, rows)
         _dataset_tmp = {
                     "img": torch.tensor(np.zeros(shape=(size, self._cfg.image_shape[0], self._cfg.image_shape[0], 3)), dtype=torch.uint8, device=self._cfg.device), 
                     "pose": torch.tensor(np.zeros(shape=(size, len(self._cfg.dataset.action_std)),), dtype=torch.float, device=self._cfg.device),
@@ -290,7 +374,7 @@ class CircularBuffer:
                     } 
         if old_data is not None:
             for key in _dataset_tmp:
-                if key == "t5_language_embedding" and self._cfg.dataset.encode_with_t5 is False:
+                if _dataset_tmp[key] is None:
                     continue
                 _dataset_tmp[key][:len(old_data[key])] = old_data[key]
 
@@ -299,6 +383,7 @@ class CircularBuffer:
 
 
     def print_mem_footprint(self):
+        """Print approximate memory use of the buffer and major image fields."""
         from pympler import asizeof
         print("Memory used by the dataset cBuffer:", get_total_dict_size(self._dataset_tmp) / 1e6, "MB")
         ## Compute the memory use of the datset part self._dataset_tmp["img"]
@@ -306,9 +391,34 @@ class CircularBuffer:
         print("Memory used by the dataset cBuffer goal image:", asizeof.asizeof(self._dataset_tmp["goal_img"]) / 1e6, "MB")
         print("Memory used by the dataset cBuffer: t5_language_embedding", asizeof.asizeof(self._dataset_tmp["t5_language_embedding"]) / 1e6, "MB")
 
+    @_buffer_locked
     def add(self, obs, action, goal, goal_img, language_instruction=None, pose=None, terminated=0, 
-            morphology=0, init_state=None):
-        """ Add an observation, action, goal, goal image, rotation delta, and open gripper state to the buffer."""
+            morphology=0, init_state=None, episode_key=None):
+        """Insert one timestep sample into the circular buffer.
+
+        Args:
+            obs: Current RGB observation image, typically shaped ``[H, W, 3]``.
+            action: Action vector for this timestep. Its length should match the
+                configured action dimension.
+            goal: Full natural-language goal string.
+            goal_img: Goal RGB image, typically shaped ``[H, W, 3]``.
+            language_instruction: Optional precomputed T5 language embedding for
+                ``goal``. If absent and T5 encoding is enabled, the embedding is
+                computed with ``model.process_text_embedding_for_buffer``.
+            pose: Optional robot pose/state vector for this timestep.
+            terminated: Episode-boundary flag. A truthy value marks the last
+                timestep of a trajectory.
+            morphology: Reserved field for morphology/domain labels. Currently
+                unused by this implementation.
+            init_state: Optional LIBERO simulator initial state associated with
+                the trajectory.
+            episode_key: Optional stable source identifier. Repeated loads of
+                the same source episode retain the same train/validation split.
+
+        Side Effects:
+            Writes into ``self._dataset_tmp`` at ``self._index``, increments the
+            sample count, and advances or grows the buffer.
+        """
     
         self._dataset_tmp["img"][self._index] = torch.tensor(np.array(obs), dtype=torch.uint8, device=self._cfg.device)
         self._dataset_tmp["goal_img"][self._index] = torch.tensor(np.array(goal_img), dtype=torch.uint8, device=self._cfg.device)
@@ -325,7 +435,15 @@ class CircularBuffer:
         if self._cfg.dataset.encode_with_t5:
             if language_instruction is not None:
                 ##TODO: This does not work if the original language instrictuion size is less than the new max_block_size
-                self._dataset_tmp["t5_language_embedding"][self._index] = torch.tensor(language_instruction[:self._cfg.max_block_size], dtype=torch.float, device=self._cfg.device)
+                destination = self._dataset_tmp["t5_language_embedding"][self._index]
+                source = torch.as_tensor(
+                                        language_instruction,
+                                        dtype=destination.dtype,
+                                        device=destination.device,
+                                    )
+                n_tokens = min(destination.shape[0], source.shape[0])
+                destination.zero_()
+                destination[:n_tokens] = source[:n_tokens]
             else:
                 with torch.profiler.record_function("Process goal text with T5"):
                     goal_ = self._model.process_text_embedding_for_buffer(goal, tokenizer=self._tokenizer, text_model=self._text_model)
@@ -334,7 +452,20 @@ class CircularBuffer:
         goal_ = " " * self._cfg.max_block_size
         goal_ = goal[:self._cfg.max_block_size] + goal_[len(goal):self._cfg.max_block_size] 
         # assert len(goal_) == self._cfg.max_block_size
-        self._dataset_tmp["goal"][self._index] = torch.tensor(self._encode_txt(goal_), dtype=torch.float, device=self._cfg.device)
+        self._dataset_tmp["goal"][self._index] = torch.tensor(self._encode_txt(goal_), dtype=torch.long, device=self._cfg.device)
+        if self._active_episode is None:
+            if episode_key is not None and episode_key in self._episode_keys:
+                self._active_episode = self._episode_keys[episode_key]
+            else:
+                self._active_episode = self._next_episode_id
+                self._next_episode_id += 1
+                if episode_key is not None:
+                    self._episode_keys[episode_key] = self._active_episode
+        self._row_episode_ids[self._index] = self._active_episode
+        self._row_write_ids[self._index] = self._count
+        if bool(np.asarray(terminated).item()):
+            self._active_episode = None
+        self._split_indices_cache.clear()
         self._count += 1
         if self._cfg.dataset.download_all is True and (self._count >= self._size):
             ## Double the buffer sizes to fit all the data.
@@ -342,16 +473,104 @@ class CircularBuffer:
             self.print_mem_footprint()
             old_data = self._dataset_tmp
             self._dataset_tmp = self.update_internal_dataset(self._size * 2, old_data=old_data)
-        else:
-            self._index = (self._index + 1) % self._size
+        self._index = (self._index + 1) % self._size
 
-    def get_batch_grp(self, split, cfg, batch_size, morphology=0):
+    @_buffer_locked
+    def _get_split_indices(self, split, obs_stacking, action_stacking):
+        """Return eligible rows with seeded, persistent episode membership.
+
+        Histories stay within episodes. Neither history nor action chunks cross
+        a circular-buffer write discontinuity. Chunks may cross termination
+        flags: get_batch_grp masks subsequent actions out of the loss.
+        """
+        if split not in self._sampling_rng:
+            raise ValueError(f"Unknown split {split!r}; expected 'train' or 'val'.")
+        if obs_stacking < 1 or action_stacking < 1:
+            raise ValueError("Observation and action stacking must both be >= 1.")
+        key = (split, obs_stacking, action_stacking)
+        if key in self._split_indices_cache:
+            return self._split_indices_cache[key]
+        fraction = float(getattr(self._cfg.dataset, "validation_fraction", 0.2))
+        if not 0 < fraction < 1:
+            raise ValueError("dataset.validation_fraction must be between 0 and 1.")
+        n = min(self._count, self._size)
+        episode_ids = self._row_episode_ids[:n]
+        episodes = np.unique(episode_ids[episode_ids >= 0])
+        if not self._episode_splits:
+            if len(episodes) < 2:
+                raise ValueError(
+                    "Episode-level validation requires at least two episodes in the buffer. "
+                    "Increase dataset.buffer_size or load a dataset with more episodes."
+                )
+            shuffled = self._split_rng.permutation(episodes)
+            n_val = min(len(episodes) - 1, max(1, int(np.ceil(len(episodes) * fraction))))
+            self._episode_splits.update({int(e): "val" if i < n_val else "train"
+                                         for i, e in enumerate(shuffled)})
+        else:
+            for episode in episodes:
+                if int(episode) not in self._episode_splits:
+                    self._episode_splits[int(episode)] = (
+                        "val" if self._split_rng.random() < fraction else "train"
+                    )
+        starts = np.arange(obs_stacking - 1, n - action_stacking + 1, dtype=np.int64)
+        valid = np.array([self._episode_splits[int(e)] == split
+                          for e in episode_ids[starts]], dtype=bool)
+        terminated = self._dataset_tmp["terminated"][:n, 0].detach().cpu().numpy().astype(bool)
+        writes = self._row_write_ids[:n]
+        for offset in range(1, obs_stacking):
+            valid &= episode_ids[starts - offset] == episode_ids[starts]
+            valid &= ~terminated[starts - offset]
+            valid &= writes[starts - offset] == writes[starts] - offset
+        for offset in range(1, action_stacking):
+            valid &= writes[starts + offset] == writes[starts] + offset
+        candidates = starts[valid]
+        if not len(candidates):
+            raise ValueError(
+                f"No eligible {split} samples for observation history {obs_stacking} "
+                f"and action chunk {action_stacking}. Increase the buffer size or load "
+                "more/longer episodes; train and validation never share episodes."
+            )
+        self._split_indices_cache[key] = candidates
+        return candidates
+
+    @_buffer_locked
+    def get_batch_grp(self, split, cfg, batch_size, morphology=0, *,
+                      evaluation=False, indices=None, return_raw_actions=False):
+        """Sample a random GRP training batch from the buffer.
+
+        Args:
+            split: Logical split name such as ``"train"`` or ``"val"``.
+                Whole episodes are assigned to disjoint, seeded splits.
+            cfg: Hydra/OmegaConf configuration controlling stacking, device,
+                T5 usage, augmentation flags, and batch construction.
+            batch_size: Number of independent timesteps to sample.
+            morphology: Reserved field for domain/morphology selection.
+                Currently unused.
+            evaluation: Disable observation augmentation and state/action noise.
+            indices: Optional explicit starting rows, used for fixed evaluation.
+            return_raw_actions: Append original, unquantized [B, K, D] actions.
+
+        Returns:
+            Tuple ``(x, pose, x_goal, x_goal_img, y, last_action, y_mask)`` where:
+            ``x`` is the normalized observation image tensor with optional
+            history stacked in channels, ``pose`` is the encoded pose tensor,
+            ``x_goal`` is either token IDs or T5 embeddings, ``x_goal_img`` is
+            the normalized goal image tensor, ``y`` is the target action tensor,
+            and ``last_action`` is the encoded previous action with episode
+            boundaries zeroed out. ``y_mask`` marks valid action timesteps.
+
+        Notes:
+            The sampled indices reserve enough room for observation history and
+            future action chunks according to ``obs_stacking`` and
+            ``action_stacking``.
+        """
         # from torchvision import transforms
         from torchvision.transforms import v2 # Recommend v2 for new code
         from einops import rearrange
-        if self._cfg.policy.use_image_augmentations:
+        if self._cfg.policy.use_image_augmentations and not evaluation:
             # TODO:
             ## Add image Augmentations to improve performance
+            pass
         else:
             transform_crop_scale = v2.Compose([
                 v2.ToDtype(torch.float32) # Convert to float [0,1] after crop/resize
@@ -361,7 +580,14 @@ class CircularBuffer:
         data = self._dataset_tmp
         
         ## Randomly sample indices for the batch but account for action stacking past the index and obs_stacking before the index.
-        ix = np.random.randint(min(self._count, self._size)-((cfg.policy.action_stacking + cfg.policy.obs_stacking)-1), size=(batch_size,))
+        if indices is None:
+            eligible = self._get_split_indices(split, cfg.policy.obs_stacking, cfg.policy.action_stacking)
+            ix = self._sampling_rng[split].choice(eligible, size=batch_size, replace=True)
+        else:
+            ix = np.asarray(indices, dtype=np.int64)
+            if ix.shape != (batch_size,):
+                raise ValueError("Explicit indices must have shape [batch_size].")
+        sampled_rows = ix
         ix = torch.tensor(ix).to(cfg.device)
         
         obs_ = data["img"][ix-cfg.policy.obs_stacking+1].to(torch.float).unsqueeze(1) # Convert to [B, T, C, H, W] format for torchvision transforms, and back.
@@ -372,7 +598,7 @@ class CircularBuffer:
     
         pose = self._model.encode_pose(data["pose"][ix].to(torch.float32)) # Convert to [B, T, C]
         ## Add noise to the pose for data augmentation
-        if cfg.policy.add_noise_to_state:
+        if cfg.policy.add_noise_to_state and not evaluation:
             noise = torch.randn_like(pose) * cfg.policy.state_noise_std
             pose = pose + noise
 
@@ -386,39 +612,57 @@ class CircularBuffer:
     
         # TODO: 
         ## Provide the block masking logic for the attention head
-        y = 0 ## discrete or continuous actions
         
+        offsets = torch.arange(cfg.policy.action_stacking, device=cfg.device).unsqueeze(0)  # Shape: [1, action_stacking]
+        indices = (ix.unsqueeze(1) + offsets) #Shape: (B, action_stacking) ordered as (B1_action1, B1_action2, ..., B2_action1, B2_action2, ...)
+        terminated_indices = data['terminated'][indices,0]
+        
+        # this operation propagates the termination flag forward, 
+        # and then we subtract the original termination flag to get a mask 
+        # that is 0 for all timesteps after a termination and 1 for all 
+        # timesteps before and including a termination.
+        y_mask = ~((terminated_indices.cumsum(dim=1) - terminated_indices).bool())  # Shape: (B, action_stacking)
+        action_batch = data["action"][indices, :] # Shape (B, action_stacking , action_dim)
+        normalized_action_batch = self._model.encode_action(action_batch.flatten(start_dim=1)).unflatten(dim=-1, sizes = (cfg.policy.action_stacking, cfg.action_dim)) # Shape (B, action_stacking, action_dim)
+
+        # If actions are continuous we return the mask and the action batch so we can mask things in the loss
+        y = normalized_action_batch.flatten(1)
+    
         # Get last action (action at timestep before current observation)
         ## Zero out the last action if ix == 0
         row_mask = torch.logical_and(ix > 0, (data["terminated"][ix - 1][:,0] - 1) * -1) # if the previous step was terminated, we also zero out the last action
-        last_action = torch.zeros_like(y[:, :cfg.action_dim])
+        previous_is_contiguous = (
+            (sampled_rows > 0)
+            & (self._row_episode_ids[sampled_rows - 1] == self._row_episode_ids[sampled_rows])
+            & (self._row_write_ids[sampled_rows - 1] == self._row_write_ids[sampled_rows] - 1)
+        )
+        row_mask &= torch.as_tensor(previous_is_contiguous, device=cfg.device)
+        last_action = last_action = torch.zeros_like(data["action"][ix])
         last_action[row_mask] = data["action"][ix - 1][row_mask]
         last_action = self._model.encode_action(last_action)
         # last_action = self._model.encode_action(data["action"][ix - 1]) if ix > 0 else torch.zeros_like(y[:, :cfg.action_dim])
         ## Add noise to the last_action for data augmentation
-        if cfg.policy.add_noise_to_state:
+        if cfg.policy.add_noise_to_state and not evaluation:
             noise = torch.randn_like(last_action) * cfg.policy.state_noise_std
             last_action = last_action + noise
         
-        return x, pose, x_goal, x_goal_img, y, last_action
-    
+        batch = (x, pose, x_goal, x_goal_img, y, last_action, y_mask)
+        return (*batch, action_batch) if return_raw_actions else batch
+
     def get_trajectory(self, trajectory_index=0):
-        """
-        Extract a trajectory from the buffer based on trajectory index.
-        Trajectories are separated by the 'terminated' indicator.
+        """Extract one trajectory by scanning termination flags.
         
         Args:
-            trajectory_index (int): Which trajectory to retrieve (0 for first, 1 for second, etc.)
+            trajectory_index: Zero-based trajectory number to retrieve.
         
         Returns:
-            list: A list of dictionaries, each containing a step with keys:
-                - 'observation': image observation
-                - 'action': action taken
-                - 'goal': goal text
-                - 'goal_img': goal image
-                - 'pose': pose/state information
-                - 't5_language_embedding': T5 embedding (if applicable)
-                - 'terminated': boolean indicating if episode ended
+            A list of per-timestep dictionaries. Each dictionary contains the
+            observation image, action, goal text, goal image, pose, termination
+            flag, optional init state, and optional T5 language embedding.
+
+        Raises:
+            IndexError: If the requested trajectory is not present in the
+                currently populated portion of the buffer.
         """
         data = self._dataset_tmp
         trajectory_count = 0
@@ -463,6 +707,17 @@ class CircularBuffer:
         return trajectory
     
     def shuffle(self, shared_queue):
+        """Background worker that refreshes the buffer when signaled.
+
+        Args:
+            shared_queue: Queue used by the training loop to request data
+                refreshes. Any non-``None`` item triggers a call to
+                ``get_multi_dataset_portion``. A ``None`` item stops the worker.
+
+        Notes:
+            This path only has an effect when TFDS builders were created during
+            initialization, which requires ``cfg.dataset.num_episodes > 0``.
+        """
         print("num", shared_queue)
         while True:
             data = shared_queue.get() ## Update the data when messaged from the Queue
@@ -472,8 +727,17 @@ class CircularBuffer:
             get_multi_dataset_portion(self._builders, self, self._cfg)
 
     def save(self, path):
-        """
-        Save the dataset to a file.
+        """Serialize the populated buffer as a Hugging Face dataset.
+
+        Args:
+            path: Destination identifier/path requested by the caller. The
+                current implementation pushes to ``cfg.dataset.to_name`` after
+                preparing the dataset.
+
+        Side Effects:
+            Trims unused rows, converts image arrays for Hugging Face
+            visualization, recomputes action normalization statistics, writes a
+            local ``config.json``, and pushes the resulting dataset to the Hub.
         """
         ## Prepare dataset for push to huggingface
         from datasets import Dataset
@@ -526,7 +790,7 @@ def get_dataset_portion(builder, cbuffer, cfg, list_, dataset_name=None):
     for c in list(list_):
         datasetRemote = builder.as_dataset(split='train[' + str(c) + ':' + str(c+cfg.dataset.chunk_size) + ']') ## Most likely a very slow way to get data from the dataset, but it is a better mix
         gc.collect()
-        for episode in datasetRemote:
+        for episode_index, episode in enumerate(datasetRemote):
             episode = list(episode['steps'])
             ## https://github.com/openvla/openvla/blob/main/prismatic/vla/datasets/rlds/oxe/transforms.py
             episode = apply_transforms(episode, cfg, dataset_name)
@@ -541,6 +805,7 @@ def get_dataset_portion(builder, cbuffer, cfg, list_, dataset_name=None):
                             goal_img=goal_img,
                             terminated = 1 if (i == (len(episode) - 1)) or episode[i]['terminated'] else 0,
                             pose = pose,
+                            episode_key=(dataset_name, int(c) + episode_index),
                             # morphology = cfg.dataset.dataset_indicies[dataset_name]["morphology"],
                             )
     print("A terminé le mélange.")
@@ -585,6 +850,9 @@ def get_multi_dataset_portion(builders, cbuffer, cfg):
     Helper function to get a portion of the dataset.
     Supports both direct loading and huggingface from_generator option.
     """
+    if not builders:
+        return
+
     import tensorflow_datasets as tfds
     import numpy as np
     from tqdm import tqdm, trange
@@ -631,7 +899,7 @@ def get_multi_dataset_portion(builders, cbuffer, cfg):
             # Use original direct loading approach
             get_dataset_portion(builder, cbuffer, cfg, dataset_name=dataset_name, list_=ix)
 
-@hydra.main(config_path="./conf", config_name="64pix-pose")
+@hydra.main(version_base=None, config_path="./conf", config_name="64pix-pose")
 def my_main(cfg: DictConfig):
     import numpy as np
     # ------------
