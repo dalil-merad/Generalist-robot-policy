@@ -147,14 +147,16 @@ class DictWrapper(gym.ObservationWrapper):
         Step the environment and return the observation from the specified key.
         """
         obs, reward, done, info = self.env.step(action) ## LIBERO does not return truncated
-        return obs[self._obs_key][::-1, :, :], reward, done, False, obs ## Not sure why the image was upside down.
+        return obs[self._obs_key][::-1, ::-1, :], reward, done, False, obs
 
     def reset(self, **kwargs):
         """
         Reset the environment and return the observation from the specified key.
         """
         obs = self.env.reset()
-        return obs[self._obs_key][::-1, :, :], obs
+        if kwargs.get("options", {}).get("init_state") is not None:
+            obs = self.env.set_init_state(kwargs["options"]["init_state"])
+        return obs[self._obs_key][::-1, ::-1, :], obs
 
 def eval_libero(model, device, cfg, iter_=0, log_dir="./", 
                 tokenizer=None, text_model=None, wandb=None):
@@ -266,10 +268,8 @@ def eval_libero(model, device, cfg, iter_=0, log_dir="./",
                 init_state = init_states[init_state_id]
                 goal_img = None
             
-            env.reset()
-            env.set_init_state(init_state)
             env_ = FrameStackObservation(DictWrapper(env, obs_key="agentview_image"), cfg.policy.obs_stacking) ## Stacking the observations
-            obs, info = env_.reset()
+            obs, info = env_.reset(options={"init_state": init_state})
 
             mask = get_blocked_mask(cfg, targets=None, T=0) ## Get the blocked mask
             
