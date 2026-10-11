@@ -147,10 +147,10 @@ def my_main(cfg: DictConfig):
             ## Update the dataset
             shared_queue.put('shuffle')
 
-        xb, xp, xg, xgi, yb, last_action, _ = cBuffer.get_batch_grp('train', cfg, cfg.batch_size)
+        xb, xp, xg, xgi, yb, last_action, y_mask = cBuffer.get_batch_grp('train', cfg, cfg.batch_size)
 
         # evaluate the loss
-        logits, loss = model(xb, xg, xgi, yb, pose=xp, last_action=last_action)
+        logits, loss = model(xb, xg, xgi, yb, pose=xp, last_action=last_action, target_mask=y_mask)
         
         # backward pass
         loss.backward()
