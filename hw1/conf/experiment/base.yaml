@@ -1,0 +1,18 @@
+# @package _global_
+n_embd: 256
+policy:
+  action_stacking: 1
+  obs_stacking: 1
+  discrete_actions:
+    enabled: false
+  random_masking_enabled: true
+dataset:
+  to_name: gberseth/libero-data-no-noops-64px
+  recompute_normalizations: true
+  encode_with_t5: false
+hydra:
+  run:
+    dir: data/${experiment.name}/${now:%Y-%m-%d_%H-%M-%S-%f}
+  sweep:
+    dir: data/multirun/${now:%Y-%m-%d_%H-%M-%S-%f}
+    subdir: ${hydra.job.num}_${experiment.name}

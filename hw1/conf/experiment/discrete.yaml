@@ -1,0 +1,11 @@
+# @package _global_
+defaults:
+  - base
+  - _self_
+
+experiment:
+  name: q1_discrete
+policy:
+  discrete_actions:
+    enabled: true
+    num_bins: 14

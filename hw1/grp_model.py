@@ -122,10 +122,17 @@ class GRP(nn.Module):
         self.blocks = nn.Sequential(*[Block(cfg.n_embd, cfg.n_head, cfg.dropout) for _ in range(cfg.n_blocks)])
         
         # 5) Classification MLP head to produce action predictions from the output of the transformer blocks.
-        self.classifier = nn.Linear(
-            cfg.n_embd, cfg.action_dim * cfg.policy.action_stacking
-        )  
-        self.loss = nn.MSELoss(reduction='none')  # Use MSE loss for continuous actions
+        if self._cfg.policy.discrete_actions.enabled:
+            # One distribution over bins per action component and timestep.
+            self.classifier = nn.Linear(
+                cfg.n_embd, cfg.action_dim * cfg.policy.action_stacking * cfg.policy.discrete_actions.num_bins
+            )
+            self.loss = nn.CrossEntropyLoss(ignore_index=-100)  # Use cross-entropy loss for discrete actions
+        else:
+            self.classifier = nn.Linear(
+                cfg.n_embd, cfg.action_dim * cfg.policy.action_stacking
+            )  
+            self.loss = nn.MSELoss(reduction='none')  # Use MSE loss for continuous actions
 
         self.cls_token = nn.Parameter(torch.randn(1, 1, cfg.n_embd))
 
@@ -221,14 +228,18 @@ class GRP(nn.Module):
         ######################################################
         
         # Shape continuous: (BATCH_SIZE, action_dim * action_stacking)
+        # Shape discrete: (BATCH_SIZE, action_dim * action_stacking * num_bins)
         logits = self.classifier(cls_token)  
         loss = None
 
         if targets is not None:
-            targets_mask_expanded = torch.repeat_interleave(target_mask, repeats=self._cfg.action_dim, dim=1).long()
-            raw_loss = self.loss(logits, targets)  # MSE loss for continuous actions
-            masked_loss = raw_loss * targets_mask_expanded  # Apply the mask to the loss
-            loss = masked_loss.sum() / (targets_mask_expanded.sum() + 1e-8)  # Avoid division by zero
+            if self._cfg.policy.discrete_actions.enabled:
+                loss = self.loss(logits.reshape(-1, self._cfg.policy.discrete_actions.num_bins), targets.reshape(-1))  # Cross-entropy loss for discrete actions
+            else:
+                targets_mask_expanded = torch.repeat_interleave(target_mask, repeats=self._cfg.action_dim, dim=1).long()
+                raw_loss = self.loss(logits, targets)  # MSE loss for continuous actions
+                masked_loss = raw_loss * targets_mask_expanded  # Apply the mask to the loss
+                loss = masked_loss.sum() / (targets_mask_expanded.sum() + 1e-8)  # Avoid division by zero
 
         return (logits, loss)
     
@@ -295,6 +306,20 @@ class GRP(nn.Module):
         so evaluation can slice out each timestep's D action components.
         """
         import torch as _torch
+        discrete = self._cfg.policy.discrete_actions
+        if discrete.enabled:
+            edges = _torch.linspace(
+                discrete.lower, discrete.upper, discrete.num_bins + 1,
+                dtype=action_tensor.dtype, device=action_tensor.device,
+            )
+            centers = (edges[:-1] + edges[1:]) / 2
+            bin_logits = action_tensor.reshape(
+                *action_tensor.shape[:-1],
+                self._cfg.policy.action_stacking * self._cfg.action_dim,
+                discrete.num_bins,
+            )
+            action_tensor = centers[bin_logits.argmax(dim=-1)]
+
         action_mean = _torch.tensor(np.repeat([self._cfg.dataset.action_mean], self._cfg.policy.action_stacking, axis=0).flatten(), 
                                    dtype=action_tensor.dtype, device=action_tensor.device)
         action_std = _torch.tensor(np.repeat([self._cfg.dataset.action_std], self._cfg.policy.action_stacking, axis=0).flatten(), 

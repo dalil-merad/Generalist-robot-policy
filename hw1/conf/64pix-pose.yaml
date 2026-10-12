@@ -1,5 +1,6 @@
 defaults:
   - dataset: libero
+  - _self_
 
 
 experiment:
@@ -16,13 +17,18 @@ max_block_size: 16 ## Tokens for langauge processing
 vocab_size: 32 ## Will be overidden by code
 n_patches: 8
 patch_size: 8
-max_iters: 25000
+max_iters: 10000
 eval_interval: 100 # How often to run eval over the validation set
 learning_rate: 3e-4
 lr_schedule: linear ## ['inverse_sqrt', 'linear']
 eval_iters: 5
 policy:
   action_stacking: 1
+  discrete_actions:
+    enabled: false
+    lower: -1.0
+    upper: 1.0
+    num_bins: 14
   obs_stacking: 1
   use_image_augmentations: false
   dtype: 'float32'
@@ -62,9 +68,9 @@ image_shape: [64, 64, 3]
 data_shuffel_interval: 1000 ## How often to reshuffle the data buffer, grabbing new random sequences from the cloud.
 
 profiler:
-  enable: false
+  enable: true
   params:
     # record_shapes: true
     profile_memory: true
     with_stack: true
-    use_cuda: true
+    use_cuda: true  

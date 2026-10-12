@@ -335,6 +335,12 @@ class CircularBuffer:
             get_multi_dataset_portion(self._builders, self, self._cfg)
             print("Time to load full dataset:", time.time() - start_)
 
+        if cfg.policy.discrete_actions.enabled:
+            lower, upper = cfg.policy.discrete_actions.lower, cfg.policy.discrete_actions.upper
+            num_bins = cfg.policy.discrete_actions.num_bins
+            self.edges = torch.linspace( lower, upper, num_bins + 1, device=cfg.device, dtype=torch.float32,)
+
+            
     def update_internal_dataset(self, size, old_data=None):
         """Create or grfow the internal tensor dictionary.
 
@@ -625,9 +631,14 @@ class CircularBuffer:
         action_batch = data["action"][indices, :] # Shape (B, action_stacking , action_dim)
         normalized_action_batch = self._model.encode_action(action_batch.flatten(start_dim=1)).unflatten(dim=-1, sizes = (cfg.policy.action_stacking, cfg.action_dim)) # Shape (B, action_stacking, action_dim)
 
-        # If actions are continuous we return the mask and the action batch so we can mask things in the loss
-        y = normalized_action_batch.flatten(1)
-    
+        if cfg.policy.discrete_actions.enabled:
+            #If actions are discreet, we bin them into 14 bins and then put all non masked to -100.
+            bin_indices = torch.bucketize(normalized_action_batch.contiguous(), self.edges[1:-1])
+            y = bin_indices.masked_fill(~y_mask.unsqueeze(-1), -100).flatten(start_dim=1) # Shape (B, action_stacking * action_dim)
+        else:
+            # If actions are continuous we return the mask and the action batch so we can mask things in the loss
+            y = normalized_action_batch.flatten(1)
+        
         # Get last action (action at timestep before current observation)
         ## Zero out the last action if ix == 0
         row_mask = torch.logical_and(ix > 0, (data["terminated"][ix - 1][:,0] - 1) * -1) # if the previous step was terminated, we also zero out the last action
