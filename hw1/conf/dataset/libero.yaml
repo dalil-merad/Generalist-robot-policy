@@ -1,4 +1,4 @@
-to_name: gberseth/libero-data-no-noops-64px # https://huggingface.co/datasets/gberseth/libero-data-64px-full
+to_name: gberseth/libero_spatial_0 # https://huggingface.co/datasets/gberseth/libero-data-64px-full
 num_episodes: 0
 chunk_size: 100
 buffer_size: 50000

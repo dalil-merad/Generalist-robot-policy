@@ -1,0 +1,8 @@
+# @package _global_
+defaults:
+  - base
+  - _self_
+
+experiment:
+  name: q2_encoding128
+n_embd: 128
