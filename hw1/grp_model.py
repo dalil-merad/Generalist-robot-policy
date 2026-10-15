@@ -378,20 +378,28 @@ class GRP(nn.Module):
 
 @torch.no_grad()
 def estimate_loss(model, dataset):
-    losses = {}
+    """Evaluate fixed, noise-free samples without changing training mode/RNGs."""
+    out = {}
     was_training = model.training
     model.eval()
     try:
-        for split in ('train', 'val'):
-            total = 0.0
-            for _ in range(model._cfg.eval_iters):
-                images, pose, text, goal, actions, previous, mask = dataset.get_batch_grp(
-                    split, model._cfg, model._cfg.batch_size
-                )
-                _, loss = model(images, text, goal, actions, pose=pose,
-                                last_action=previous, target_mask=mask)
-                total += loss.item()
-            losses[split] = total / model._cfg.eval_iters
+        for split in ['train', 'val']:
+            loss_sum = action_sse = 0.0
+            count = 0
+            for k in range(model._cfg.eval_iters):
+                X, x_pose, x_goal, x_goal_img, Y, last_action, y_mask, raw_actions = dataset.get_evaluation_batch(split, k)
+                logits, loss = model(X, x_goal, x_goal_img, Y, pose=x_pose, last_action=last_action, target_mask=y_mask)
+                decoded = model.decode_action(logits).reshape_as(raw_actions)
+                valid = y_mask.unsqueeze(-1).expand_as(raw_actions)
+                squared_error = (decoded - raw_actions).square().masked_fill(~valid, 0)
+                n_valid = int(valid.sum().item())
+                loss_sum += loss.item() * n_valid
+                count += n_valid
+                action_sse += squared_error.sum().item()
+            if count == 0:
+                raise ValueError(f"No valid action targets in the {split} evaluation batches.")
+            out[split] = loss_sum / count
+            out[f"{split}/action_mse"] = action_sse / count
     finally:
         model.train(was_training)
-    return losses
+    return out

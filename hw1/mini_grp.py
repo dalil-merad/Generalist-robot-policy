@@ -5,7 +5,11 @@ import hydra
 from omegaconf import DictConfig, OmegaConf
 import threading
 from queue import Queue
+from pathlib import Path
 import torch
+import json
+import time
+from training_artifacts import append_metrics, save_checkpoint
 
 def get_inverse_sqrt_lambda(optimizer, warmup_steps):
     """
@@ -23,7 +27,7 @@ def get_inverse_sqrt_lambda(optimizer, warmup_steps):
             return float(warmup_steps) / float(current_step)**0.5
     return lr_lambda
 
-@hydra.main(config_path="./conf", config_name="64pix-pose")
+@hydra.main(version_base=None, config_path="./conf", config_name="64pix-pose")
 def my_main(cfg: DictConfig):
     torch.manual_seed(cfg.r_seed)
     log_dir = hydra.core.hydra_config.HydraConfig.get().runtime.output_dir
@@ -49,7 +53,9 @@ def my_main(cfg: DictConfig):
     if cfg.dataset.encode_with_t5: ## Load T5 model
         # TODO:    
         ## Load the T5 model and tokenizer
-        pass
+        from transformers import T5Tokenizer, T5ForConditionalGeneration
+        tokenizer = T5Tokenizer.from_pretrained('t5-small')
+        text_model = T5ForConditionalGeneration.from_pretrained('t5-small').to(cfg.device)
 
     from mini_shuffel_buffer import CircularBuffer, get_dataset_portion
 
@@ -73,9 +79,18 @@ def my_main(cfg: DictConfig):
     from sim_eval import eval_model_in_sim
     model.to(cfg.device)
     cBuffer = CircularBuffer(cfg.dataset.buffer_size, cfg, model)
+    evaluation_manifest = cBuffer.prepare_evaluation()
+    with (Path(log_dir) / "evaluation_samples.json").open("w") as output:
+        json.dump(evaluation_manifest, output, indent=2)
+    OmegaConf.save(cfg, Path(log_dir) / "effective_config.yaml", resolve=True)
+    if wandb is not None:
+        wandb.config.update(OmegaConf.to_container(cfg, resolve=True), allow_val_change=True)
+
+    def allocated_memory_mb():
+        return torch.cuda.memory_allocated(cfg.device) / 1e6 if torch.device(cfg.device).type == "cuda" else 0.0
     print(sum(p.numel() for p in model.parameters())/1e6, 'M parameters')
     ## Print the amount of memory used by the model
-    print("Memory used by the model:", torch.cuda.memory_allocated(cfg.device) / 1e6, "MB")
+    print("Memory used by the model:", allocated_memory_mb(), "MB")
     ## Print the amount of memory used by the dataset cBuffer
     from pympler import asizeof
     cBuffer.print_mem_footprint()
@@ -87,7 +102,8 @@ def my_main(cfg: DictConfig):
     if schedule_type == 'linear':
         import torch.optim.lr_scheduler as lr_scheduler
         from torch.optim.lr_scheduler import LinearLR
-        scheduler = LinearLR(optimizer, start_factor=1.0, end_factor=0.1, total_iters=cfg.max_iters)
+        update_count = max(1, (cfg.max_iters + cfg.gradient_accumulation_steps - 1) // cfg.gradient_accumulation_steps)
+        scheduler = LinearLR(optimizer, start_factor=1.0, end_factor=0.1, total_iters=update_count)
     else:  # inverse_sqrt
         lr_lambda = get_inverse_sqrt_lambda(optimizer, warmup_steps=1000)
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
@@ -103,7 +119,7 @@ def my_main(cfg: DictConfig):
         env_unwrapped = env.env.env.env ## Updated gymnasium wrapper adds lots of wrappers.
 
     shared_queue = Queue(maxsize=1)
-    data_thread = threading.Thread(target=cBuffer.shuffle, args=(shared_queue,))
+    data_thread = threading.Thread(target=cBuffer.shuffle, args=(shared_queue,), daemon=True)
     data_thread.start()
 
     # Initialize cProfile if enabled
@@ -113,25 +129,36 @@ def my_main(cfg: DictConfig):
         profiler = cProfile.Profile()
         profiler.enable()
 
+    training_started = time.perf_counter()
+    optimizer_steps = 0
+    checkpoint_interval = int(getattr(cfg, "checkpoint_interval", cfg.data_shuffel_interval))
+    if checkpoint_interval < 1 or cfg.gradient_accumulation_steps < 1:
+        raise ValueError("checkpoint_interval and gradient_accumulation_steps must be positive.")
     for iter in range(cfg.max_iters+1):
-        if iter % cfg.eval_interval == 0 or iter == cfg.max_iters - 1:
+        if iter % cfg.eval_interval == 0 or iter == cfg.max_iters:
             losses = estimate_loss(model, cBuffer)
-            print(f"step {iter}: train loss {losses['train']:.6f}, val loss {losses['val']:.6f}, memory {torch.cuda.memory_allocated(cfg.device) / 1e6:.2f} MB")
+            metrics = {
+                "iteration": iter, "optimizer_step": optimizer_steps,
+                "elapsed_seconds": time.perf_counter() - training_started,
+                "learning_rate": optimizer.param_groups[0]["lr"],
+                "train loss": losses["train"], "val loss": losses["val"],
+                **{key: value for key, value in losses.items() if key not in ("train", "val")},
+                "memory": allocated_memory_mb(),
+                "buffer_size": asizeof.asizeof(cBuffer) / 1e6,
+            }
+            append_metrics(log_dir, metrics)
+            print(f"step {iter}: train loss {losses['train']:.6f}, val loss {losses['val']:.6f}, "
+                  f"val action MSE {losses['val/action_mse']:.6f}, "
+                  f"memory {allocated_memory_mb():.2f} MB")
             if not cfg.testing:
-                wandb.log({"train loss": losses['train'], "val loss": losses['val'],
-                        "memory": torch.cuda.memory_allocated(cfg.device) / 1e6,
-                        "buffer_size": asizeof.asizeof(cBuffer) / 1e6}, step=iter)
+                wandb.log(metrics, step=iter)
             if cfg.profiler.enable:
                 stats = pstats.Stats(profiler)
                 stats.sort_stats(pstats.SortKey.TIME).print_stats(20)
 
-        if iter % cfg.data_shuffel_interval == 0 or iter == cfg.max_iters - 1:
-            path_ = "./miniGRP.pth"
-            torch.save(model, path_, pickle_module=dill) ## serialize class objects as well.
-            ## Save the grp_model.py file into the output folder as well
-            import shutil
-            shutil.copy(hydra.utils.get_original_cwd()+"/mini-grp/grp_model.py", log_dir)
-            print("Model saved to " + path_)
+        if iter % checkpoint_interval == 0 or iter == cfg.max_iters:
+            path_ = save_checkpoint(model, log_dir, iter)
+            print(f"Model saved to {path_}")
         
         if cfg.simEval and (iter % cfg.eval_vid_iters == 0) and (iter !=0): ## Do this eval infrequently because it takes a fiar bit of compute
             if "simple_env" in cfg.simEval:
@@ -143,6 +170,9 @@ def my_main(cfg: DictConfig):
                 eval_libero(model, device=cfg.device, cfg=cfg, iter_=iter, log_dir=log_dir, 
                             tokenizer=tokenizer, text_model=text_model, wandb=wandb)
 
+        if iter == cfg.max_iters:
+            break
+
         if iter % cfg.data_shuffel_interval == 0 and iter > 0:
             ## Update the dataset
             shared_queue.put('shuffle')
@@ -153,12 +183,15 @@ def my_main(cfg: DictConfig):
         logits, loss = model(xb, xg, xgi, yb, pose=xp, last_action=last_action, target_mask=y_mask)
         
         # backward pass
-        loss.backward()
-        # max_norm is the maximum allowed norm of the gradients
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        window_start = (iter // cfg.gradient_accumulation_steps) * cfg.gradient_accumulation_steps
+        window_size = min(cfg.gradient_accumulation_steps, cfg.max_iters - window_start)
+        (loss / window_size).backward()
 
-        if (iter + 1) % cfg.gradient_accumulation_steps == 0:
+        if (iter + 1) % cfg.gradient_accumulation_steps == 0 or iter + 1 == cfg.max_iters:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
+            scheduler.step()
+            optimizer_steps += 1
             optimizer.zero_grad(set_to_none=True)
 
     if not cfg.testing:

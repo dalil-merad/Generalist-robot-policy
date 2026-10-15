@@ -22,6 +22,12 @@ eval_interval: 100 # How often to run eval over the validation set
 learning_rate: 3e-4
 lr_schedule: linear ## ['inverse_sqrt', 'linear']
 eval_iters: 5
+evaluation:
+  seed: 1337
+  batch_size: 32
+  reference_obs_stacking: 1
+  reference_action_stacking: 1
+checkpoint_interval: 1000
 policy:
   action_stacking: 1
   discrete_actions:

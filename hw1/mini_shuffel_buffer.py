@@ -236,6 +236,8 @@ class CircularBuffer:
             "val": np.random.default_rng(split_seed + 1),
         }
         self._split_indices_cache = {}
+        self._evaluation_batches = {}
+        self._evaluation_manifest = {}
         
         self._dataset_tmp = self.update_internal_dataset(size, old_data=None) 
                     
@@ -660,6 +662,62 @@ class CircularBuffer:
         batch = (x, pose, x_goal, x_goal_img, y, last_action, y_mask)
         return (*batch, action_batch) if return_raw_actions else batch
 
+    @_buffer_locked
+    def prepare_evaluation(self):
+        """Freeze noise-free CPU batches before training or buffer refresh.
+
+        All planned ablations use the same sampling population: enough room for
+        two observations and eight actions, regardless of the model's own H/K.
+        Batches retain raw targets, so discrete metrics do not compare against
+        bin centers used as labels. Training RNGs are never advanced here.
+        """
+        settings = self._cfg.get("evaluation", {})
+        batch_size = int(settings.get("batch_size", 32))
+        n_batches = int(self._cfg.eval_iters)
+        seed = int(settings.get("seed", 1337))
+        history = int(settings.get("reference_obs_stacking", 2))
+        chunk = int(settings.get("reference_action_stacking", 8))
+        if batch_size < 1 or n_batches < 1:
+            raise ValueError("Evaluation batch_size and eval_iters must be positive.")
+        if self._cfg.policy.obs_stacking > history or self._cfg.policy.action_stacking > chunk:
+            raise ValueError(
+                "Increase evaluation.reference_obs_stacking/reference_action_stacking "
+                "for every compared run to cover the largest model history/chunk."
+            )
+        for offset, split in enumerate(("train", "val")):
+            if split in self._evaluation_batches:
+                continue
+            eligible = self._get_split_indices(split, history, chunk)
+            starts = np.random.default_rng(seed + offset).choice(
+                eligible, size=(n_batches, batch_size), replace=True,
+            )
+            batches = []
+            for rows in starts:
+                batch = self.get_batch_grp(
+                    split, self._cfg, batch_size, evaluation=True,
+                    indices=rows, return_raw_actions=True,
+                )
+                batches.append(tuple(t.detach().cpu().clone() for t in batch))
+            self._evaluation_batches[split] = batches
+            self._evaluation_manifest[split] = {
+                "row_indices": starts.tolist(),
+                "episode_ids": self._row_episode_ids[starts].tolist(),
+                "write_ids": self._row_write_ids[starts].tolist(),
+            }
+        return {
+            "dataset": self._cfg.dataset.to_name,
+            "seed": seed, "batch_size": batch_size, "batches": n_batches,
+            "reference_obs_stacking": history,
+            "reference_action_stacking": chunk,
+            "splits": self._evaluation_manifest,
+        }
+
+    def get_evaluation_batch(self, split, batch_index):
+        """Read a frozen batch on the model device; refresh never changes it."""
+        if split not in self._evaluation_batches:
+            self.prepare_evaluation()
+        return tuple(t.to(self._cfg.device) for t in self._evaluation_batches[split][batch_index])
+    
     def get_trajectory(self, trajectory_index=0):
         """Extract one trajectory by scanning termination flags.
         
