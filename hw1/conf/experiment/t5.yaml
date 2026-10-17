@@ -1,0 +1,10 @@
+# @package _global_
+defaults:
+  - base
+  - _self_
+
+experiment:
+  name: q3_t5
+n_embd: 512
+dataset:
+  encode_with_t5: true

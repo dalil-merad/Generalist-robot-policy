@@ -109,7 +109,8 @@ class GRP(nn.Module):
         # TODO DONE:
         
         ## Provide the logic for the GRP network
-        self.token_embedding_table = nn.Embedding(cfg.vocab_size, cfg.n_embd)
+        if not self._cfg.dataset.encode_with_t5:
+            self.token_embedding_table = nn.Embedding(cfg.vocab_size, cfg.n_embd)
 
         # Linear layer to project the patches of shape (BATCH_SIZE, n_obs_history*n_patches*n_patches, SEQ_LEN) to (BATCH_SIZE, SEQ_LEN, n_embd)
         # For example a 64x64 image with patch size 8 would have 64 patches/tokens per image or 64*obs_stacking tokens for the history stacked case,
@@ -149,7 +150,10 @@ class GRP(nn.Module):
         obs_patches = get_patches_fast(images, self._cfg)
         patches_g = get_patches_fast(goal_imgs, self._cfg)
 
-        goals_txt_embeddings = self.token_embedding_table(goals_txt)
+        if self._cfg.dataset.encode_with_t5:
+            goals_txt_embeddings = goals_txt
+        else:
+            goals_txt_embeddings = self.token_embedding_table(goals_txt)
 
         B, T, E = goals_txt_embeddings.shape
 
@@ -289,14 +293,39 @@ class GRP(nn.Module):
     def encode_text_goal(self, goal, tokenizer=None, text_model=None):
         import numpy as _np
         import torch as _torch
-        pad = " " * self._cfg.max_block_size
-        goal_ = goal[:self._cfg.max_block_size] + pad[len(goal):self._cfg.max_block_size]
-        try:
-            stoi = {c: i for i, c in enumerate(self._cfg.dataset.chars_list)}
-            ids = [stoi.get(c, 0) for c in goal_]
-        except Exception:
-            ids = [0] * self._cfg.max_block_size
-        return _torch.tensor(_np.expand_dims(_np.array(ids, dtype=_np.int64), axis=0), dtype=_torch.long, device=self._cfg.device)
+        if self._cfg.dataset.encode_with_t5:
+            if tokenizer is None or text_model is None:
+                raise ValueError("tokenizer and text_model must be provided when using T5 encoding")
+            # TODO:    
+            ## Provide the logic converting text goal to T5 embedding tensor
+            input_ids = tokenizer(goal, return_tensors="pt").input_ids.to(self._cfg.device)
+            with torch.no_grad():
+                goal_embedding = text_model.encoder(input_ids).last_hidden_state.detach()
+                return goal_embedding  # Shape: (1, seq_len, n_embd)
+        else:
+            pad = " " * self._cfg.max_block_size
+            goal_ = goal[:self._cfg.max_block_size] + pad[len(goal):self._cfg.max_block_size]
+            try:
+                stoi = {c: i for i, c in enumerate(self._cfg.dataset.chars_list)}
+                ids = [stoi.get(c, 0) for c in goal_]
+            except Exception:
+                ids = [0] * self._cfg.max_block_size
+            return _torch.tensor(_np.expand_dims(_np.array(ids, dtype=_np.int64), axis=0), dtype=_torch.long, device=self._cfg.device)
+
+    def process_text_embedding_for_buffer(self, goal, tokenizer=None, text_model=None):
+        """
+        Process text goal embedding for storing in the circular buffer.
+        Returns a numpy array of shape (max_block_size, n_embd) without batch dimension.
+        """
+        import numpy as _np
+        if tokenizer is None or text_model is None:
+            raise ValueError("tokenizer and text_model must be provided when using T5 encoding")
+        
+        goal_ = _np.zeros((self._cfg.max_block_size, self._cfg.n_embd), dtype=_np.float32)
+        input_ids = tokenizer(goal, return_tensors="pt").input_ids
+        goal_t = text_model.encoder(input_ids).last_hidden_state.detach().cpu().numpy()
+        goal_[:len(goal_t[0]), :] = goal_t[0][:self._cfg.max_block_size]
+        return goal_
 
     def decode_action(self, action_tensor):
         """Convert flat model predictions to flat actions in original units.
