@@ -88,6 +88,7 @@ def eval_model_in_sim(cfg, model, device, log_dir, env, env_unwrapped,
                 obs, reward, done, truncated, info = env.step(act_)
                 image = get_image_from_maniskill2_obs_dict(env_unwrapped, obs)
                 image = image[:,:,:3] ## Remove last dimension of image color
+                obs_hist.append(image.copy())
                 # Store the original image for video before stacking/processing
                 frames.append(image)
                 reward = -(np.linalg.norm(info["eof_to_obj1_diff"]) + np.linalg.norm(info["eof_to_obj1_diff"])) ## Use a shaped reward as distance between gripper and objects

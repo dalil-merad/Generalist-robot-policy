@@ -1,0 +1,9 @@
+# @package _global_
+defaults:
+  - t5
+  - _self_
+
+experiment:
+  name: q4_history2
+policy:
+  obs_stacking: 2
