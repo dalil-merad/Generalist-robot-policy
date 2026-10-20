@@ -1,0 +1,9 @@
+# @package _global_
+defaults:
+  - history2
+  - _self_
+
+experiment:
+  name: q5_chunk8
+policy:
+  action_stacking: 8

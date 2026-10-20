@@ -413,8 +413,8 @@ def estimate_loss(model, dataset):
     model.eval()
     try:
         for split in ['train', 'val']:
-            loss_sum = action_sse = 0.0
-            count = 0
+            loss_sum = action_sse = first_action_sse = 0.0
+            count = first_count = 0
             for k in range(model._cfg.eval_iters):
                 X, x_pose, x_goal, x_goal_img, Y, last_action, y_mask, raw_actions = dataset.get_evaluation_batch(split, k)
                 logits, loss = model(X, x_goal, x_goal_img, Y, pose=x_pose, last_action=last_action, target_mask=y_mask)
@@ -425,10 +425,13 @@ def estimate_loss(model, dataset):
                 loss_sum += loss.item() * n_valid
                 count += n_valid
                 action_sse += squared_error.sum().item()
-            if count == 0:
+                first_action_sse += squared_error[:, 0].sum().item()
+                first_count += int(valid[:, 0].sum().item())
+            if count == 0 or first_count == 0:
                 raise ValueError(f"No valid action targets in the {split} evaluation batches.")
             out[split] = loss_sum / count
             out[f"{split}/action_mse"] = action_sse / count
+            out[f"{split}/first_action_mse"] = first_action_sse / first_count
     finally:
         model.train(was_training)
     return out

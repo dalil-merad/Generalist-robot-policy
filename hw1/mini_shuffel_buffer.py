@@ -630,6 +630,10 @@ class CircularBuffer:
         # that is 0 for all timesteps after a termination and 1 for all 
         # timesteps before and including a termination.
         y_mask = ~((terminated_indices.cumsum(dim=1) - terminated_indices).bool())  # Shape: (B, action_stacking)
+        action_rows = sampled_rows[:, None] + np.arange(cfg.policy.action_stacking)[None, :]
+        same_episode = self._row_episode_ids[action_rows] == self._row_episode_ids[sampled_rows, None]
+        y_mask &= torch.as_tensor(same_episode, device=cfg.device)
+      
         action_batch = data["action"][indices, :] # Shape (B, action_stacking , action_dim)
         normalized_action_batch = self._model.encode_action(action_batch.flatten(start_dim=1)).unflatten(dim=-1, sizes = (cfg.policy.action_stacking, cfg.action_dim)) # Shape (B, action_stacking, action_dim)
 

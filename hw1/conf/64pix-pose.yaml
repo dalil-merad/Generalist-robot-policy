@@ -26,7 +26,7 @@ evaluation:
   seed: 1337
   batch_size: 32
   reference_obs_stacking: 2
-  reference_action_stacking: 1
+  reference_action_stacking: 8
 checkpoint_interval: 1000
 policy:
   action_stacking: 1

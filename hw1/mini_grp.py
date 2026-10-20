@@ -149,6 +149,7 @@ def my_main(cfg: DictConfig):
             append_metrics(log_dir, metrics)
             print(f"step {iter}: train loss {losses['train']:.6f}, val loss {losses['val']:.6f}, "
                   f"val action MSE {losses['val/action_mse']:.6f}, "
+                  f"val first-action MSE {losses['val/first_action_mse']:.6f}, "
                   f"memory {allocated_memory_mb():.2f} MB")
             if not cfg.testing:
                 wandb.log(metrics, step=iter)
