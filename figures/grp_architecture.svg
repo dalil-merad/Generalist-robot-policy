@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="656" viewBox="0 0 940 656" role="img" aria-labelledby="title description">
+  <title id="title">GRP architecture and goal conditioning</title>
+  <desc id="description">Observation frames and a goal image are split into patches and projected separately. The instruction is embedded using a character lookup or T5. A learned summary token is prepended to the observation, goal image, and text tokens. Sinusoidal positional embeddings are added before the transformer. A per-example mask controls whether attention sees the text goal, image goal, or both. The action head reads the updated summary token to predict one action or a chunk.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#52637b"/>
+    </marker>
+    <marker id="mask-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#975b16"/>
+    </marker>
+    <style>
+      text { font-family: Inter, 'DejaVu Sans', sans-serif; fill: #17243a; text-anchor: middle; }
+      .title { font-size: 24px; font-weight: 700; }
+      .label { font-size: 16px; font-weight: 700; }
+      .detail { font-size: 12px; fill: #42536a; }
+      .chip { font-size: 13px; font-weight: 700; }
+      .left { text-anchor: start; }
+      .right { text-anchor: end; }
+      .edge { fill: none; stroke: #52637b; stroke-width: 1.65; marker-end: url(#arrow); }
+      .mask-edge { fill: none; stroke: #975b16; stroke-width: 1.65; stroke-dasharray: 5 4; marker-end: url(#mask-arrow); }
+      .obs { fill: #e9f3ff; stroke: #91b5de; }
+      .image { fill: #e6f6ed; stroke: #87bda2; }
+      .text { fill: #f1eaff; stroke: #b6a0de; }
+      .neutral { fill: #fff; stroke: #aebacf; }
+      .summary { fill: #e9eef6; stroke: #9eacc0; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="938" height="654" rx="18" fill="#f7f9fc" stroke="#d7e0eb"/>
+  <text x="470" y="39" class="title">Generalist Robotics Policy</text>
+
+  <!-- Three input streams -->
+  <g>
+    <rect x="40" y="60" width="270" height="54" rx="9" class="obs"/>
+    <text x="175" y="83" class="label">Observation frames</text>
+    <text x="175" y="102" class="detail">One or two 64 × 64 RGB frames</text>
+
+    <rect x="335" y="60" width="270" height="54" rx="9" class="image"/>
+    <text x="470" y="83" class="label">Goal image</text>
+    <text x="470" y="102" class="detail">One 64 × 64 RGB image</text>
+
+    <rect x="630" y="60" width="270" height="54" rx="9" class="text"/>
+    <text x="765" y="83" class="label">Text instruction</text>
+    <text x="765" y="102" class="detail">Natural-language goal</text>
+
+    <path d="M175 114 V132" class="edge"/>
+    <path d="M470 114 V132" class="edge"/>
+    <path d="M765 114 V132" class="edge"/>
+
+    <rect x="40" y="136" width="270" height="69" rx="9" class="obs"/>
+    <text x="175" y="158" class="label">Patch + project</text>
+    <text x="175" y="178" class="detail">8 × 8 patches, 64 per frame</text>
+    <text x="175" y="195" class="detail">Learned observation projection</text>
+
+    <rect x="335" y="136" width="270" height="69" rx="9" class="image"/>
+    <text x="470" y="158" class="label">Patch + project</text>
+    <text x="470" y="178" class="detail">8 × 8 patches, 64 per image</text>
+    <text x="470" y="195" class="detail">Separate learned goal projection</text>
+
+    <rect x="630" y="136" width="270" height="69" rx="9" class="text"/>
+    <text x="765" y="158" class="label">Encode text</text>
+    <text x="765" y="178" class="detail">Learned character embeddings</text>
+    <text x="765" y="195" class="detail">or pretrained T5 embeddings</text>
+  </g>
+
+  <!-- Token order and positional embeddings -->
+  <rect x="40" y="233" width="860" height="77" rx="10" class="neutral"/>
+  <text x="56" y="280" class="label left">Token sequence</text>
+
+  <path d="M175 205 V220 H420 V259" class="edge"/>
+  <path d="M470 205 V229 H609 V259" class="edge"/>
+  <path d="M765 205 V220 H799.5 V259" class="edge"/>
+
+  <rect x="205" y="263" width="130" height="30" rx="6" class="summary"/>
+  <text x="270" y="283" class="chip">Learned [CLS]</text>
+  <rect x="343" y="263" width="154" height="30" rx="6" class="obs"/>
+  <text x="420" y="283" class="chip">Observation tokens</text>
+  <rect x="505" y="263" width="208" height="30" rx="6" class="image"/>
+  <text x="609" y="283" class="chip">Goal-image tokens</text>
+  <rect x="721" y="263" width="157" height="30" rx="6" class="text"/>
+  <text x="799.5" y="283" class="chip">Text tokens</text>
+
+  <path d="M470 310 V327" class="edge"/>
+  <rect x="276" y="331" width="388" height="44" rx="8" class="neutral"/>
+  <text x="470" y="358" class="label">Add sinusoidal positional embeddings</text>
+
+  <!-- Attention mask is a separate input to the transformer -->
+  <path d="M470 375 V416" class="edge"/>
+  <rect x="296" y="420" width="348" height="57" rx="9" fill="#243b5a"/>
+  <text x="470" y="454" class="label" style="fill:#fff">Transformer encoder</text>
+
+  <rect x="678" y="390" width="222" height="140" rx="9" fill="#fff5e3" stroke="#c99c5b"/>
+  <text x="691" y="413" class="label left">Random goal masking</text>
+  <text x="691" y="431" class="detail left">Sampled per training example</text>
+  <path d="M691 441 H887" stroke="#e1c79d"/>
+  <text x="691" y="458" class="detail left">Text only · hide image</text>
+  <text x="887" y="458" class="detail right">33%</text>
+  <text x="691" y="475" class="detail left">Image only · hide text</text>
+  <text x="887" y="475" class="detail right">33%</text>
+  <text x="691" y="492" class="detail left">Both goals visible</text>
+  <text x="887" y="492" class="detail right">34%</text>
+  <text x="691" y="516" class="detail left">Observations always visible</text>
+  <path d="M678 448 H648" class="mask-edge"/>
+
+  <path d="M470 477 V512" class="edge"/>
+  <text x="483" y="499" class="detail left">Updated [CLS]</text>
+  <rect x="296" y="516" width="348" height="52" rx="8" class="neutral"/>
+  <text x="470" y="537" class="label">Linear action head</text>
+  <text x="470" y="555" class="detail">Normalized continuous values or discrete bin logits</text>
+
+  <path d="M470 568 V587" class="edge"/>
+  <text x="483" y="582" class="detail left">Decode</text>
+  <rect x="296" y="591" width="348" height="49" rx="9" fill="#dce9fd" stroke="#93acd0"/>
+  <text x="470" y="612" class="label">Predicted action or action chunk</text>
+  <text x="470" y="630" class="detail">Original action units</text>
+</svg>
