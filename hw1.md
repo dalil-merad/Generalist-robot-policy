@@ -8,7 +8,7 @@ You can complete the homework by addressing the #TODO: in the files.
 
 # GRP Transformer Similar to [Octo](https://octo-models.github.io/).
 
-The provided [code](grp_model.py) is an example of a vision transformer. Modifiy this code to become a multi-modal transformer model that accepts images and text as input and outputs either classes or continuous values. Make sure to impliment the block masking to train the model to work when goals are provided via images or text.
+The provided [code](hw1/grp_model.py) is an example of a vision transformer. Modifiy this code to become a multi-modal transformer model that accepts images and text as input and outputs either classes or continuous values. Make sure to impliment the block masking to train the model to work when goals are provided via images or text.
 
 ### Discrete vs Continuous Action Space [4pts]
 

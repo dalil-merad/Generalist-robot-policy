@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 import json
 import time
-from training_artifacts import append_metrics, save_checkpoint
+from utils.training_artifacts import append_metrics, save_checkpoint
 
 def get_inverse_sqrt_lambda(optimizer, warmup_steps):
     """

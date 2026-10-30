@@ -23,5 +23,5 @@ def save_checkpoint(model, log_dir, step):
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
     torch.save(model, checkpoint, pickle_module=dill)
     shutil.copyfile(checkpoint, directory / "miniGRP.pth")
-    shutil.copyfile(Path(__file__).resolve().with_name("grp_model.py"), directory / "grp_model.py")
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "grp_model.py", directory / "grp_model.py")
     return checkpoint
